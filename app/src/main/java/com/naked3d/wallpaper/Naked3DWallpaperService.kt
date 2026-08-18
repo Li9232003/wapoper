@@ -6,10 +6,6 @@ import android.graphics.BitmapFactory
 import android.opengl.GLSurfaceView
 import java.io.File
 
-/**
- * 裸眼3D动态壁纸服务。
- * 读取用户在主界面中选择并保存的自定义图片+深度图，渲染为裸眼3D壁纸。
- */
 class Naked3DWallpaperService : GLWallpaperService() {
 
     private lateinit var sensorController: SensorController
@@ -22,11 +18,9 @@ class Naked3DWallpaperService : GLWallpaperService() {
         sensorController = SensorController(this)
         renderer = WallpaperRenderer(sensorController)
 
-        // 读取用户保存的强度设置
         val strength = prefs.getFloat("strength", 0.08f)
         renderer.parallaxStrength = strength
 
-        // 加载用户保存的图片（在后台线程加载，避免阻塞主线程）
         loadSavedImage()
     }
 

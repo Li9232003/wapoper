@@ -10,17 +10,12 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Bundle
-import android.provider.OpenableColumns
 import android.view.Gravity
-import android.view.View
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import java.io.File
 import java.io.FileOutputStream
 
-/**
- * 主界面：选择图片 → 生成深度图 → 预览3D效果 → 设置为壁纸。
- */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var glSurfaceView: GLSurfaceView
@@ -30,7 +25,6 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
     private lateinit var strengthBar: SeekBar
-    private lateinit var modeGroup: RadioGroup
     private lateinit var setWallpaperBtn: Button
     private lateinit var chooseBtn: Button
 
@@ -49,8 +43,6 @@ class MainActivity : AppCompatActivity() {
         renderer = WallpaperRenderer(sensorController)
 
         buildUI()
-
-        // 如果之前设置过图片，加载出来预览
         loadSavedImage()
     }
 
@@ -61,7 +53,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(32, 32, 32, 32)
         }
 
-        // 标题
         val title = TextView(this).apply {
             text = "裸眼3D壁纸"
             textSize = 24f
@@ -71,20 +62,16 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(title)
 
-        // GL预览区域
         glSurfaceView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(2)
-            setRenderer(renderer)
+            setRenderer(this@MainActivity.renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
         }
         root.addView(glSurfaceView)
 
-        // 状态文字
         statusText = TextView(this).apply {
             text = "请选择一张图片"
             textSize = 14f
@@ -94,7 +81,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(statusText)
 
-        // 选择图片按钮
         chooseBtn = Button(this).apply {
             text = "选择图片"
             textSize = 16f
@@ -102,7 +88,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(chooseBtn)
 
-        // 深度模式选择
         val modeLabel = TextView(this).apply {
             text = "深度模式："
             textSize = 14f
@@ -111,7 +96,7 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(modeLabel)
 
-        modeGroup = RadioGroup(this).apply {
+        val modeGroup = RadioGroup(this).apply {
             orientation = RadioGroup.HORIZONTAL
             gravity = Gravity.CENTER
         }
@@ -137,7 +122,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(modeGroup)
 
-        // 视差强度
         val strengthLabel = TextView(this).apply {
             text = "3D强度："
             textSize = 14f
@@ -161,7 +145,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(strengthBar)
 
-        // 设置壁纸按钮
         setWallpaperBtn = Button(this).apply {
             text = "设置为壁纸"
             textSize = 18f
@@ -193,7 +176,6 @@ class MainActivity : AppCompatActivity() {
         statusText.text = "正在处理图片..."
         Thread {
             try {
-                // 读取图片并限制最大尺寸，避免内存溢出
                 val inputStream = contentResolver.openInputStream(uri)
                 val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeStream(inputStream, null, options)
@@ -254,7 +236,6 @@ class MainActivity : AppCompatActivity() {
 
         Thread {
             try {
-                // 保存到应用内部存储
                 val imgFile = File(filesDir, "wallpaper_image.png")
                 val depthFile = File(filesDir, "wallpaper_depth.png")
 
@@ -285,7 +266,7 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
             putExtra(
                 WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
-                ComponentName(this, Naked3DWallpaperService::class.java)
+                ComponentName(this@MainActivity, Naked3DWallpaperService::class.java)
             )
         }
         try {
