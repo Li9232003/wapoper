@@ -1,389 +1,279 @@
 package com.naked3d.wallpaper
 
+import android.graphics.Bitmap
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
-import android.opengl.Matrix
+import android.opengl.GLUtils
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.random.Random
 
 /**
- * 裸眼3D壁纸渲染器。
+ * 裸眼3D壁纸渲染器 —— 基于图片+深度图的视差映射。
  *
- * 景深裸3D实现原理：
- * 1. 场景中分布多层不同 Z 深度的粒子（远景/中景/近景/前景）
- * 2. 手机陀螺仪驱动相机在 XY 平面偏移（模拟头部移动）
- * 3. 透视投影下，不同深度的物体产生不同幅度的视差位移
- * 4. 近景位移大、远景位移小 → 真实立体感
- * 5. 深度决定粒子大小、亮度、运动速度，强化景深感知
+ * 原理：
+ * 1. 用户提供一张原图 + 一张对应的深度图（灰度图，越白越近）
+ * 2. 手机陀螺仪驱动相机偏移 (uOffset)
+ * 3. 片元着色器中，每个像素根据自身深度值做不同幅度的纹理坐标偏移
+ * 4. 近景（深度大）偏移多，远景偏移少 → 真实视差 = 裸眼3D
+ * 5. 配合边缘填充和轻微放大，避免位移后露出黑边
  */
-class WallpaperRenderer(private val sensorController: SensorController) : GLSurfaceView.Renderer {
+class WallpaperRenderer(
+    private val sensorController: SensorController
+) : GLSurfaceView.Renderer {
 
-    // ---- 矩阵 ----
-    private val projectionMatrix = FloatArray(16)
-    private val viewMatrix = FloatArray(16)
-    private val modelMatrix = FloatArray(16)
-    private val mvpMatrix = FloatArray(16)
+    // 全屏四边形顶点 (x,y) + 纹理坐标 (u,v)
+    private val vertexData = floatArrayOf(
+        // x,    y,    u, v
+        -1f, -1f,  0f, 1f,  // 左下
+         1f, -1f,  1f, 1f,  // 右下
+        -1f,  1f,  0f, 0f,  // 左上
+         1f,  1f,  1f, 0f   // 右上
+    )
+    private lateinit var vertexBuffer: FloatBuffer
 
-    // ---- 着色器程序 ----
-    private var particleProgram = 0
-    private var wireframeProgram = 0
+    private var program = 0
+    private var imageTexture = 0
+    private var depthTexture = 0
 
-    // ---- 粒子层 ----
-    private lateinit var farStars: ParticleLayer
-    private lateinit var midStars: ParticleLayer
-    private lateinit var nearStars: ParticleLayer
-    private lateinit var foregroundDust: ParticleLayer
+    // 视差强度（越大3D感越强，但太大会变形）
+    var parallaxStrength = 0.08f
 
-    // ---- 中心3D物体（二十面体线框）----
-    private var wireframeVertexBuffer: FloatBuffer? = null
-    private var wireframeVertexCount = 0
+    // 图片纵横比适配
+    private var imageAspectRatio = 1f
+    private var screenAspectRatio = 1f
 
-    // ---- 时间/动画 ----
-    private var startTime = 0L
-    private var width = 1
-    private var height = 1
+    // 待加载的图片（由外部设置）
+    @Volatile private var pendingImage: Bitmap? = null
+    @Volatile private var pendingDepth: Bitmap? = null
+    private var hasImage = false
 
-    // ---- 相机参数 ----
-    private val eyeZ = 6.0f
-    private val fovY = 60.0f // 透视视野
-
-    // ==================== 生命周期 ====================
+    fun setImage(image: Bitmap, depth: Bitmap) {
+        pendingImage = image
+        pendingDepth = depth
+    }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        GLES20.glClearColor(0.02f, 0.02f, 0.06f, 1.0f)
-        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
-        GLES20.glDepthFunc(GLES20.GL_LEQUAL)
-        GLES20.glEnable(GLES20.GL_BLEND)
-        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
 
-        particleProgram = createProgram(VERTEX_SHADER_PARTICLE, FRAGMENT_SHADER_PARTICLE)
-        wireframeProgram = createProgram(VERTEX_SHADER_WIREFRAME, FRAGMENT_SHADER_WIREFRAME)
+        vertexBuffer = ByteBuffer.allocateDirect(vertexData.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .put(vertexData)
+        vertexBuffer.position(0)
 
-        initParticleLayers()
-        initWireframeIcosahedron()
-
-        startTime = System.nanoTime()
+        program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        this.width = width
-        this.height = height
         GLES20.glViewport(0, 0, width, height)
-
-        val ratio = width.toFloat() / height.toFloat()
-        Matrix.setIdentityM(projectionMatrix, 0)
-        Matrix.perspectiveM(projectionMatrix, 0, fovY, ratio, 0.1f, 100f)
+        screenAspectRatio = width.toFloat() / height.toFloat()
     }
 
     override fun onDrawFrame(gl: GL10?) {
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-
-        val time = (System.nanoTime() - startTime) / 1_000_000_000f
-
-        // 传感器驱动的相机偏移（核心：裸眼3D视差来源）
-        val camX = sensorController.cameraOffsetX
-        val camY = sensorController.cameraOffsetY
-
-        // 构建视图矩阵：相机位置随手机倾斜偏移，看向原点
-        Matrix.setLookAtM(
-            viewMatrix, 0,
-            camX, camY, eyeZ,       // 相机位置（偏移 = 头部追踪）
-            0f, 0f, 0f,             // 观察目标
-            0f, 1f, 0f              // 上方向
-        )
-
-        // 绘制各层（从远到近）
-        drawParticleLayer(farStars, time, 0.15f)
-        drawParticleLayer(midStars, time, 0.35f)
-        drawWireframe(time, camX, camY)
-        drawParticleLayer(nearStars, time, 0.7f)
-        drawParticleLayer(foregroundDust, time, 1.2f)
-    }
-
-    // ==================== 粒子系统 ====================
-
-    private fun initParticleLayers() {
-        farStars = ParticleLayer(count = 180, zMin = -14f, zMax = -8f, sizeBase = 8f, brightness = 0.4f)
-        midStars = ParticleLayer(count = 320, zMin = -8f, zMax = -3.5f, sizeBase = 14f, brightness = 0.7f)
-        nearStars = ParticleLayer(count = 200, zMin = -3.5f, zMax = 0.5f, sizeBase = 22f, brightness = 1.0f)
-        foregroundDust = ParticleLayer(count = 120, zMin = 0.5f, zMax = 3f, sizeBase = 30f, brightness = 0.5f, dust = true)
-    }
-
-    private fun drawParticleLayer(layer: ParticleLayer, time: Float, parallaxWeight: Float) {
-        GLES20.glUseProgram(particleProgram)
-
-        // 模型矩阵：整体缓慢漂浮 + 视差强化（近层移动更多）
-        Matrix.setIdentityM(modelMatrix, 0)
-        val driftX = sin(time * 0.1f * parallaxWeight) * 0.3f * parallaxWeight
-        val driftY = cos(time * 0.08f * parallaxWeight) * 0.2f * parallaxWeight
-        Matrix.translateM(modelMatrix, 0, driftX, driftY, 0f)
-
-        Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
-        Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, mvpMatrix, 0)
-
-        val uMVPMatrix = GLES20.glGetUniformLocation(particleProgram, "uMVPMatrix")
-        GLES20.glUniformMatrix4fv(uMVPMatrix, 1, false, mvpMatrix, 0)
-
-        val uTime = GLES20.glGetUniformLocation(particleProgram, "uTime")
-        GLES20.glUniform1f(uTime, time)
-
-        val uBrightness = GLES20.glGetUniformLocation(particleProgram, "uBrightness")
-        GLES20.glUniform1f(uBrightness, layer.brightness)
-
-        val aPosition = GLES20.glGetAttribLocation(particleProgram, "aPosition")
-        val aSize = GLES20.glGetAttribLocation(particleProgram, "aSize")
-        val aColor = GLES20.glGetAttribLocation(particleProgram, "aColor")
-        val aPhase = GLES20.glGetAttribLocation(particleProgram, "aPhase")
-
-        layer.buffer.position(0)
-        GLES20.glEnableVertexAttribArray(aPosition)
-        GLES20.glVertexAttribPointer(aPosition, 3, GLES20.GL_FLOAT, false, layer.stride, layer.buffer)
-
-        layer.buffer.position(3)
-        GLES20.glEnableVertexAttribArray(aSize)
-        GLES20.glVertexAttribPointer(aSize, 1, GLES20.GL_FLOAT, false, layer.stride, layer.buffer)
-
-        layer.buffer.position(4)
-        GLES20.glEnableVertexAttribArray(aColor)
-        GLES20.glVertexAttribPointer(aColor, 3, GLES20.GL_FLOAT, false, layer.stride, layer.buffer)
-
-        layer.buffer.position(7)
-        GLES20.glEnableVertexAttribArray(aPhase)
-        GLES20.glVertexAttribPointer(aPhase, 1, GLES20.GL_FLOAT, false, layer.stride, layer.buffer)
-
-        GLES20.glDrawArrays(GLES20.GL_POINTS, 0, layer.count)
-
-        GLES20.glDisableVertexAttribArray(aPosition)
-        GLES20.glDisableVertexAttribArray(aSize)
-        GLES20.glDisableVertexAttribArray(aColor)
-        GLES20.glDisableVertexAttribArray(aPhase)
-    }
-
-    // ==================== 中心线框二十面体 ====================
-
-    private fun initWireframeIcosahedron() {
-        // 正二十面体顶点
-        val phi = (1.0 + Math.sqrt(5.0)) / 2.0
-        val rawVerts = doubleArrayOf(
-            -1.0, phi, 0.0,   1.0, phi, 0.0,  -1.0, -phi, 0.0,   1.0, -phi, 0.0,
-            0.0, -1.0, phi,   0.0, 1.0, phi,   0.0, -1.0, -phi,  0.0, 1.0, -phi,
-            phi, 0.0, -1.0,   phi, 0.0, 1.0,  -phi, 0.0, -1.0,  -phi, 0.0, 1.0
-        )
-        // 归一化到半径 1.5
-        val scale = 1.5 / Math.sqrt(1.0 + phi * phi)
-        val verts = FloatArray(rawVerts.size) { (rawVerts[it] * scale).toFloat() }
-
-        // 二十面体的边（30条）
-        val edges = intArrayOf(
-            0,1, 0,5, 0,7, 0,10, 0,11,
-            1,5, 1,7, 1,8, 1,9,
-            2,3, 2,4, 2,6, 2,10, 2,11,
-            3,4, 3,6, 3,8, 3,9,
-            4,5, 4,9, 4,11,
-            5,9, 5,11,
-            6,7, 6,8, 6,10,
-            7,8, 7,10,
-            8,9,
-            10,11
-        )
-
-        val lineVerts = FloatArray(edges.size * 3)
-        for (i in edges.indices) {
-            val vi = edges[i] * 3
-            lineVerts[i * 3] = verts[vi]
-            lineVerts[i * 3 + 1] = verts[vi + 1]
-            lineVerts[i * 3 + 2] = verts[vi + 2]
+        // 检查是否有新图片需要加载
+        pendingImage?.let { img ->
+            pendingDepth?.let { dep ->
+                loadTextures(img, dep)
+                imageAspectRatio = img.width.toFloat() / img.height.toFloat()
+                pendingImage = null
+                pendingDepth = null
+                hasImage = true
+            }
         }
 
-        wireframeVertexCount = edges.size
-        wireframeVertexBuffer = ByteBuffer.allocateDirect(lineVerts.size * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-            .put(lineVerts)
-        wireframeVertexBuffer?.position(0)
-    }
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-    private fun drawWireframe(time: Float, camX: Float, camY: Float) {
-        val buffer = wireframeVertexBuffer ?: return
-        GLES20.glUseProgram(wireframeProgram)
-        GLES20.glLineWidth(1.5f)
+        if (!hasImage) {
+            // 没有图片时画一个渐变占位
+            drawPlaceholder()
+            return
+        }
 
-        // 模型矩阵：自转 + 轻微浮动 + 传感器微旋转（增强3D感）
-        Matrix.setIdentityM(modelMatrix, 0)
-        Matrix.translateM(modelMatrix, 0, 0f, sin(time * 0.3f) * 0.15f, 0f)
-        Matrix.rotateM(modelMatrix, 0, time * 12f, 0.3f, 1f, 0.2f)
-        // 传感器驱动的微旋转（手机倾斜时物体也微微转动，强化立体感知）
-        Matrix.rotateM(modelMatrix, 0, camX * 8f, 0f, 1f, 0f)
-        Matrix.rotateM(modelMatrix, 0, -camY * 8f, 1f, 0f, 0f)
+        GLES20.glUseProgram(program)
 
-        Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
-        Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, mvpMatrix, 0)
+        // 顶点属性
+        val aPosition = GLES20.glGetAttribLocation(program, "aPosition")
+        val aTexCoord = GLES20.glGetAttribLocation(program, "aTexCoord")
 
-        val uMVPMatrix = GLES20.glGetUniformLocation(wireframeProgram, "uMVPMatrix")
-        GLES20.glUniformMatrix4fv(uMVPMatrix, 1, false, mvpMatrix, 0)
-
-        val uColor = GLES20.glGetUniformLocation(wireframeProgram, "uColor")
-        GLES20.glUniform3f(uColor, 0.4f, 0.8f, 1.0f)
-
-        val uAlpha = GLES20.glGetUniformLocation(wireframeProgram, "uAlpha")
-        GLES20.glUniform1f(uAlpha, 0.7f)
-
-        val aPosition = GLES20.glGetAttribLocation(wireframeProgram, "aPosition")
-        buffer.position(0)
+        vertexBuffer.position(0)
         GLES20.glEnableVertexAttribArray(aPosition)
-        GLES20.glVertexAttribPointer(aPosition, 3, GLES20.GL_FLOAT, false, 0, buffer)
+        GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer)
 
-        GLES20.glDrawArrays(GLES20.GL_LINES, 0, wireframeVertexCount)
+        vertexBuffer.position(2)
+        GLES20.glEnableVertexAttribArray(aTexCoord)
+        GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer)
+
+        // 纹理
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, imageTexture)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uImage"), 0)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTexture)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uDepth"), 1)
+
+        // 相机偏移（陀螺仪驱动）
+        val offsetX = sensorController.cameraOffsetX
+        val offsetY = sensorController.cameraOffsetY
+        GLES20.glUniform2f(
+            GLES20.glGetUniformLocation(program, "uOffset"),
+            offsetX, offsetY
+        )
+
+        // 视差强度
+        GLES20.glUniform1f(
+            GLES20.glGetUniformLocation(program, "uStrength"),
+            parallaxStrength
+        )
+
+        // 图片适配（cover模式，保持比例裁剪）
+        val scale = calculateCoverScale()
+        GLES20.glUniform2f(
+            GLES20.glGetUniformLocation(program, "uTexScale"),
+            scale.first, scale.second
+        )
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
         GLES20.glDisableVertexAttribArray(aPosition)
+        GLES20.glDisableVertexAttribArray(aTexCoord)
     }
 
-    // ==================== 着色器编译 ====================
+    /**
+     * 计算cover模式的纹理缩放：让图片铺满屏幕，保持比例，超出部分裁剪。
+     * 返回 (uScale, vScale)，1.0表示不缩放，>1表示放大裁剪。
+     */
+    private fun calculateCoverScale(): Pair<Float, Float> {
+        return if (imageAspectRatio > screenAspectRatio) {
+            // 图片更宽，按高度适配，宽度裁剪
+            Pair(screenAspectRatio / imageAspectRatio, 1f)
+        } else {
+            // 图片更高，按宽度适配，高度裁剪
+            Pair(1f, imageAspectRatio / screenAspectRatio)
+        }
+    }
+
+    private fun drawPlaceholder() {
+        // 简单的深蓝色渐变占位
+        GLES20.glClearColor(0.05f, 0.05f, 0.15f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+    }
+
+    private fun loadTextures(image: Bitmap, depth: Bitmap) {
+        // 清理旧纹理
+        if (imageTexture != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(imageTexture), 0)
+        }
+        if (depthTexture != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(depthTexture), 0)
+        }
+
+        // 加载原图
+        val textures = IntArray(2)
+        GLES20.glGenTextures(2, textures, 0)
+        imageTexture = textures[0]
+        depthTexture = textures[1]
+
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, imageTexture)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, image, 0)
+
+        // 加载深度图
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTexture)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, depth, 0)
+    }
 
     private fun createProgram(vertexSource: String, fragmentSource: String): Int {
-        val vertexShader = loadShader(GLES20.GL_VERTEX_SHADER, vertexSource)
-        val fragmentShader = loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
-        val program = GLES20.glCreateProgram()
-        GLES20.glAttachShader(program, vertexShader)
-        GLES20.glAttachShader(program, fragmentShader)
-        GLES20.glLinkProgram(program)
-        val linkStatus = IntArray(1)
-        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
-        if (linkStatus[0] != GLES20.GL_TRUE) {
-            GLES20.glDeleteProgram(program)
-            throw RuntimeException("Program link failed: ${GLES20.glGetProgramInfoLog(program)}")
+        val vs = loadShader(GLES20.GL_VERTEX_SHADER, vertexSource)
+        val fs = loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
+        val p = GLES20.glCreateProgram()
+        GLES20.glAttachShader(p, vs)
+        GLES20.glAttachShader(p, fs)
+        GLES20.glLinkProgram(p)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, status, 0)
+        if (status[0] != GLES20.GL_TRUE) {
+            throw RuntimeException("Link failed: ${GLES20.glGetProgramInfoLog(p)}")
         }
-        return program
+        return p
     }
 
     private fun loadShader(type: Int, source: String): Int {
-        val shader = GLES20.glCreateShader(type)
-        GLES20.glShaderSource(shader, source)
-        GLES20.glCompileShader(shader)
-        val compileStatus = IntArray(1)
-        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compileStatus, 0)
-        if (compileStatus[0] != GLES20.GL_TRUE) {
-            GLES20.glDeleteShader(shader)
-            throw RuntimeException("Shader compile failed: ${GLES20.glGetShaderInfoLog(shader)}")
+        val s = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(s, source)
+        GLES20.glCompileShader(s)
+        val status = IntArray(1)
+        GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, status, 0)
+        if (status[0] != GLES20.GL_TRUE) {
+            throw RuntimeException("Shader compile failed: ${GLES20.glGetShaderInfoLog(s)}")
         }
-        return shader
+        return s
     }
-
-    // ==================== 粒子层数据类 ====================
-
-    private class ParticleLayer(
-        val count: Int,
-        zMin: Float,
-        zMax: Float,
-        sizeBase: Float,
-        val brightness: Float,
-        dust: Boolean = false
-    ) {
-        // 每个粒子: x,y,z, size, r,g,b, phase = 8 floats
-        val stride = 8 * 4
-        val buffer: FloatBuffer
-
-        init {
-            val data = FloatArray(count * 8)
-            val rnd = Random((zMin * 1000).toInt() + count)
-            for (i in 0 until count) {
-                val idx = i * 8
-                // 在视锥内随机分布（x,y 范围随深度增大）
-                val z = zMin + rnd.nextFloat() * (zMax - zMin)
-                val spread = abs(z) * 0.7f + 2f
-                data[idx] = (rnd.nextFloat() - 0.5f) * spread * 2.5f
-                data[idx + 1] = (rnd.nextFloat() - 0.5f) * spread * 1.8f
-                data[idx + 2] = z
-                // 大小：基础尺寸 + 随机变化（深度缩放由着色器透视计算）
-                data[idx + 3] = sizeBase * (0.6f + rnd.nextFloat() * 0.8f)
-                // 颜色：蓝白紫渐变，尘埃偏暖
-                if (dust) {
-                    data[idx + 4] = 0.8f + rnd.nextFloat() * 0.2f
-                    data[idx + 5] = 0.6f + rnd.nextFloat() * 0.3f
-                    data[idx + 6] = 0.4f + rnd.nextFloat() * 0.3f
-                } else {
-                    val hue = rnd.nextFloat()
-                    when {
-                        hue < 0.5f -> { data[idx + 4] = 0.7f; data[idx + 5] = 0.85f; data[idx + 6] = 1.0f }
-                        hue < 0.8f -> { data[idx + 4] = 1.0f; data[idx + 5] = 1.0f; data[idx + 6] = 1.0f }
-                        else -> { data[idx + 4] = 0.8f; data[idx + 5] = 0.6f; data[idx + 6] = 1.0f }
-                    }
-                }
-                // 闪烁相位
-                data[idx + 7] = rnd.nextFloat() * 6.28318f
-            }
-            buffer = ByteBuffer.allocateDirect(data.size * 4)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer()
-                .put(data)
-            buffer.position(0)
-        }
-    }
-
-    // ==================== GLSL 着色器 ====================
 
     companion object {
-        // 粒子顶点着色器：透视投影 + 点大小随深度 + 闪烁
-        private const val VERTEX_SHADER_PARTICLE = """
-            attribute vec3 aPosition;
-            attribute float aSize;
-            attribute vec3 aColor;
-            attribute float aPhase;
-            uniform mat4 uMVPMatrix;
-            uniform float uTime;
-            uniform float uBrightness;
-            varying vec3 vColor;
-            varying float vAlpha;
+        private const val VERTEX_SHADER = """
+            attribute vec2 aPosition;
+            attribute vec2 aTexCoord;
+            varying vec2 vTexCoord;
             void main() {
-                vec4 pos = uMVPMatrix * vec4(aPosition, 1.0);
-                gl_Position = pos;
-                // 点大小：透视缩小 + 闪烁脉动
-                float twinkle = 0.7 + 0.3 * sin(uTime * 2.0 + aPhase);
-                gl_PointSize = aSize * twinkle * (10.0 / max(pos.w, 0.1));
-                vColor = aColor;
-                vAlpha = uBrightness * twinkle;
+                gl_Position = vec4(aPosition, 0.0, 1.0);
+                vTexCoord = aTexCoord;
             }
         """
 
-        // 粒子片元着色器：圆形柔光粒子
-        private const val FRAGMENT_SHADER_PARTICLE = """
+        // 视差映射片元着色器：核心3D效果来源
+        private const val FRAGMENT_SHADER = """
             precision mediump float;
-            varying vec3 vColor;
-            varying float vAlpha;
-            void main() {
-                vec2 center = gl_PointCoord - vec2(0.5);
-                float dist = length(center);
-                if (dist > 0.5) discard;
-                // 柔光衰减
-                float alpha = smoothstep(0.5, 0.0, dist) * vAlpha;
-                // 中心更亮
-                vec3 color = vColor * (1.0 + smoothstep(0.3, 0.0, dist) * 0.8);
-                gl_FragColor = vec4(color, alpha);
-            }
-        """
+            varying vec2 vTexCoord;
+            uniform sampler2D uImage;
+            uniform sampler2D uDepth;
+            uniform vec2 uOffset;       // 相机偏移 (-1 ~ 1)
+            uniform float uStrength;    // 视差强度
+            uniform vec2 uTexScale;     // cover模式缩放
 
-        // 线框顶点着色器
-        private const val VERTEX_SHADER_WIREFRAME = """
-            attribute vec3 aPosition;
-            uniform mat4 uMVPMatrix;
             void main() {
-                gl_Position = uMVPMatrix * vec4(aPosition, 1.0);
-            }
-        """
+                // cover模式：居中裁剪
+                vec2 uv = (vTexCoord - 0.5) * uTexScale + 0.5;
 
-        // 线框片元着色器：发光线条
-        private const val FRAGMENT_SHADER_WIREFRAME = """
-            precision mediump float;
-            uniform vec3 uColor;
-            uniform float uAlpha;
-            void main() {
-                gl_FragColor = vec4(uColor, uAlpha);
+                // 读取深度 (0=远, 1=近)
+                float depth = texture2D(uDepth, uv).r;
+
+                // 视差偏移：近景偏移多，远景偏移少
+                // 反向偏移（相机向右移，画面内容向左移）
+                vec2 parallax = -uOffset * depth * uStrength;
+
+                // 加上基础偏移（让整张图微动，增强空间感）
+                vec2 baseShift = -uOffset * uStrength * 0.3;
+
+                vec2 sampleUV = uv + parallax + baseShift;
+
+                // 边界检测：超出范围用边缘颜色扩展（避免黑边）
+                if (sampleUV.x < 0.0 || sampleUV.x > 1.0 ||
+                    sampleUV.y < 0.0 || sampleUV.y > 1.0) {
+                    // 用最近边缘采样
+                    sampleUV = clamp(sampleUV, 0.001, 0.999);
+                    vec4 edgeColor = texture2D(uImage, sampleUV);
+                    gl_FragColor = edgeColor * 0.7;
+                    return;
+                }
+
+                vec4 color = texture2D(uImage, sampleUV);
+
+                // 近景轻微提亮，远景轻微压暗，增强景深感知
+                float depthShade = 0.85 + depth * 0.3;
+                color.rgb *= depthShade;
+
+                gl_FragColor = color;
             }
         """
     }
