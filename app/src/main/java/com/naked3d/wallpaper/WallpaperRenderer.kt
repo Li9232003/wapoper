@@ -29,7 +29,7 @@ class WallpaperRenderer(
     private var imageTexture = 0
     private var depthTexture = 0
 
-    var parallaxStrength = 0.08f
+    var parallaxStrength = 0.05f
 
     private var imageAspectRatio = 1f
     private var screenAspectRatio = 1f
@@ -207,11 +207,27 @@ class WallpaperRenderer(
             uniform float uStrength;
             uniform vec2 uTexScale;
 
+            // 软采样深度图：取周围9个点的平均，消除水纹
+            float sampleDepth(vec2 uv) {
+                vec2 texel = 1.0 / vec2(512.0, 512.0);
+                float sum = 0.0;
+                sum += texture2D(uDepth, uv + vec2(-texel.x, -texel.y)).r;
+                sum += texture2D(uDepth, uv + vec2(0.0, -texel.y)).r;
+                sum += texture2D(uDepth, uv + vec2(texel.x, -texel.y)).r;
+                sum += texture2D(uDepth, uv + vec2(-texel.x, 0.0)).r;
+                sum += texture2D(uDepth, uv).r * 2.0;
+                sum += texture2D(uDepth, uv + vec2(texel.x, 0.0)).r;
+                sum += texture2D(uDepth, uv + vec2(-texel.x, texel.y)).r;
+                sum += texture2D(uDepth, uv + vec2(0.0, texel.y)).r;
+                sum += texture2D(uDepth, uv + vec2(texel.x, texel.y)).r;
+                return sum / 10.0;
+            }
+
             void main() {
                 vec2 uv = (vTexCoord - 0.5) * uTexScale + 0.5;
-                float depth = texture2D(uDepth, uv).r;
+                float depth = sampleDepth(uv);
                 vec2 parallax = -uOffset * depth * uStrength;
-                vec2 baseShift = -uOffset * uStrength * 0.3;
+                vec2 baseShift = -uOffset * uStrength * 0.2;
                 vec2 sampleUV = uv + parallax + baseShift;
 
                 if (sampleUV.x < 0.0 || sampleUV.x > 1.0 ||
@@ -223,7 +239,7 @@ class WallpaperRenderer(
                 }
 
                 vec4 color = texture2D(uImage, sampleUV);
-                float depthShade = 0.85 + depth * 0.3;
+                float depthShade = 0.9 + depth * 0.2;
                 color.rgb *= depthShade;
                 gl_FragColor = color;
             }

@@ -37,23 +37,29 @@ object DepthMapGenerator {
         val edges = computeEdgeDensity(gray, sw, sh)
         val radial = computeRadialGradient(sw, sh)
 
+        // 先对边缘和细节做模糊，减少高频噪声
+        val edgesSmooth = gaussianBlur(edges, sw, sh, radius = 4)
+        val detailSmooth = gaussianBlur(detail, sw, sh, radius = 3)
+
         val depth = FloatArray(sw * sh)
         for (i in depth.indices) {
             var d = when (mode) {
-                Mode.AUTO -> detail[i] * 0.4f + edges[i] * 0.3f + radial[i] * 0.3f
-                Mode.PORTRAIT -> radial[i] * 0.6f + detail[i] * 0.25f + edges[i] * 0.15f
+                Mode.AUTO -> detailSmooth[i] * 0.35f + edgesSmooth[i] * 0.2f + radial[i] * 0.45f
+                Mode.PORTRAIT -> radial[i] * 0.7f + detailSmooth[i] * 0.2f + edgesSmooth[i] * 0.1f
                 Mode.LANDSCAPE -> {
                     val y = i / sw
                     val vertical = 1f - y.toFloat() / sh
-                    vertical * 0.5f + detail[i] * 0.25f + edges[i] * 0.25f
+                    vertical * 0.55f + detailSmooth[i] * 0.2f + edgesSmooth[i] * 0.25f
                 }
-                Mode.FLAT -> 0.5f + detail[i] * 0.3f + edges[i] * 0.2f
+                Mode.FLAT -> 0.5f + detailSmooth[i] * 0.25f + edgesSmooth[i] * 0.15f
             }
             d = 0.5f + (d - 0.5f) * strength
             depth[i] = d.coerceIn(0f, 1f)
         }
 
-        val smoothed = gaussianBlur(depth, sw, sh, radius = 3)
+        // 两次高斯模糊，确保深度过渡平滑，避免水纹
+        var smoothed = gaussianBlur(depth, sw, sh, radius = 5)
+        smoothed = gaussianBlur(smoothed, sw, sh, radius = 4)
         normalize(smoothed)
 
         val depthPixels = IntArray(sw * sh)

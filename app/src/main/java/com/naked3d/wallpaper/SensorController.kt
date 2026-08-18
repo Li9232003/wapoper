@@ -39,7 +39,7 @@ class SensorController(context: Context) : SensorEventListener {
     private var rawRoll = 0f
 
     // 平滑因子（0~1，越小越平滑但延迟越高）
-    private val smoothFactor = 0.12f
+    private val smoothFactor = 0.07f
 
     // 偏移灵敏度（手机倾斜多少度对应满量程偏移）
     private val sensitivityDegrees = 25f
