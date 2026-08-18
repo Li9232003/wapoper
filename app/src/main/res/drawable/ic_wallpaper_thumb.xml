@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="200dp"
+    android:height="200dp"
+    android:viewportWidth="200"
+    android:viewportHeight="200">
+    <path
+        android:fillColor="#0A0A1A"
+        android:pathData="M0,0h200v200h-200z" />
+    <!-- 远景星 -->
+    <path android:fillColor="#4060A0" android:pathData="M30,40 L31,42 L33,43 L31,44 L30,46 L29,44 L27,43 L29,42 Z" />
+    <path android:fillColor="#5070B0" android:pathData="M160,50 L161,52 L163,53 L161,54 L160,56 L159,54 L157,53 L159,52 Z" />
+    <path android:fillColor="#4060A0" android:pathData="M50,150 L51,152 L53,153 L51,154 L50,156 L49,154 L47,153 L49,152 Z" />
+    <!-- 中景星 -->
+    <path android:fillColor="#80B0FF" android:pathData="M80,70 L82,74 L86,75 L82,76 L80,80 L78,76 L74,75 L78,74 Z" />
+    <path android:fillColor="#A0C0FF" android:pathData="M140,120 L142,124 L146,125 L142,126 L140,130 L138,126 L134,125 L138,124 Z" />
+    <!-- 近景星 -->
+    <path android:fillColor="#FFFFFF" android:pathData="M60,100 L63,106 L69,107 L63,108 L60,114 L57,108 L51,107 L57,106 Z" />
+    <path android:fillColor="#E0F0FF" android:pathData="M120,90 L123,96 L129,97 L123,98 L120,104 L117,98 L111,97 L117,96 Z" />
+    <!-- 中心立方体 -->
+    <group android:scaleX="0.5" android:scaleY="0.5" android:translateX="50" android:translateY="50">
+        <path android:strokeColor="#4080FF" android:strokeWidth="3" android:fillColor="#00000000"
+            android:pathData="M120,120 L180,120 L180,180 L120,180 Z" />
+        <path android:strokeColor="#80C0FF" android:strokeWidth="3" android:fillColor="#00000000"
+            android:pathData="M100,100 L160,100 L160,160 L100,160 Z" />
+        <path android:strokeColor="#60A0FF" android:strokeWidth="2" android:fillColor="#00000000"
+            android:pathData="M100,100 L120,120 M160,100 L180,120 M160,160 L180,180 M100,160 L120,180" />
+    </group>
+</vector>
